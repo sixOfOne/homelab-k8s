@@ -1,0 +1,57 @@
+# Alerts for the Dutch Blitz homelab deployment. There is no Alertmanager,
+# so these only show in Grafana (Alerting -> Alert rules, and the Mission
+# Control dashboard). Nothing is sent anywhere.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: dutch-blitz
+  namespace: monitoring
+spec:
+  groups:
+    - name: dutch-blitz.backups
+      rules:
+        - alert: DutchBlitzBackupStale
+          # The CronJob runs every 15 minutes, so 45 minutes is three misses.
+          expr: |
+            time() - kube_cronjob_status_last_successful_time{namespace="dutch-blitz", cronjob="dutch-blitz-backup"} > 45 * 60
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Dutch Blitz backup has not succeeded in 45 minutes
+            description: "Last successful S3 snapshot was {{ $value | humanizeDuration }} ago."
+        - alert: DutchBlitzBackupMissing
+          # No successful run ever recorded (or kube-state-metrics lost it).
+          expr: |
+            absent(kube_cronjob_status_last_successful_time{namespace="dutch-blitz", cronjob="dutch-blitz-backup"})
+          for: 45m
+          labels:
+            severity: warning
+          annotations:
+            summary: No successful Dutch Blitz backup on record
+        - alert: DutchBlitzBackupJobFailed
+          expr: |
+            sum(kube_job_status_failed{namespace="dutch-blitz", job_name=~"dutch-blitz-backup-.*"}) > 0
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: A Dutch Blitz backup Job failed
+    - name: dutch-blitz.site
+      rules:
+        - alert: DutchBlitzDown
+          expr: |
+            kube_deployment_status_replicas_available{namespace="dutch-blitz", deployment="dutch-blitz"} < 1
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: The Dutch Blitz pod is not available
+        - alert: CloudflareTunnelDegraded
+          expr: |
+            sum(cloudflared_tunnel_ha_connections) < 4
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Cloudflare tunnel has fewer than 4 edge connections
