@@ -1,0 +1,111 @@
+---
+- name: Base prep
+  hosts: k3s
+  become: true
+  tasks:
+    - name: Wait for apt lock to clear
+      ansible.builtin.shell: |
+        while fuser /var/lib/dpkg/lock-frontend >/dev/null 2>&1; do sleep 3; done
+      changed_when: false
+    - name: Upgrade packages
+      ansible.builtin.apt:
+        upgrade: dist
+        update_cache: true
+    - name: Install baseline packages
+      ansible.builtin.apt:
+        name:
+          - qemu-guest-agent
+          - qemu-utils
+          - curl
+          - jq
+        state: present
+    - name: Enable qemu-guest-agent
+      ansible.builtin.service:
+        name: qemu-guest-agent
+        enabled: true
+        state: started
+    - name: Disable swap
+      ansible.builtin.shell: |
+        swapoff -a
+        sed -i.bak '/ swap / s/^/#/' /etc/fstab
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+- name: Install k3s HA (embedded etcd)
+  hosts: k3s
+  become: true
+  vars:
+    k3s_token: "{{ lookup('ansible.builtin.password', playbook_dir + '/.k3s-token chars=ascii_letters,digits length=48') }}"
+  tasks:
+    # Official k3s installer is a piped shell script (get.k3s.io).
+    - name: Install first server (cluster-init)  # noqa: command-instead-of-module
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sfL https://get.k3s.io | \
+          INSTALL_K3S_VERSION='{{ k3s_version }}' \
+          K3S_TOKEN='{{ k3s_token }}' \
+          sh -s - server \
+            --cluster-init \
+            --tls-san {{ k3s_vip }} \
+            --tls-san {{ k3s_init_ip }} \
+            --tls-san k3s-vip \
+            --write-kubeconfig-mode 644
+      args:
+        creates: /usr/local/bin/k3s
+        executable: /bin/bash
+      when: inventory_hostname in groups['k3s_init']
+      no_log: true
+    - name: Wait for first server API
+      ansible.builtin.wait_for:
+        host: "{{ k3s_init_ip }}"
+        port: 6443
+        timeout: 180
+      when: inventory_hostname in groups['k3s_init']
+    - name: Join other servers one at a time  # noqa: command-instead-of-module
+      ansible.builtin.shell: |
+        set -euo pipefail
+        curl -sfL https://get.k3s.io | \
+          INSTALL_K3S_VERSION='{{ k3s_version }}' \
+          K3S_TOKEN='{{ k3s_token }}' \
+          sh -s - server \
+            --server https://{{ k3s_init_ip }}:6443 \
+            --tls-san {{ k3s_vip }} \
+            --tls-san {{ k3s_init_ip }} \
+            --tls-san k3s-vip \
+            --write-kubeconfig-mode 644
+      args:
+        creates: /usr/local/bin/k3s
+        executable: /bin/bash
+      when: inventory_hostname in groups['k3s_join']
+      throttle: 1
+      no_log: true
+
+- name: Fetch kubeconfig
+  hosts: k3s_init
+  become: true
+  tasks:
+    - name: Fetch kubeconfig to a temp spot
+      ansible.builtin.fetch:
+        src: /etc/rancher/k3s/k3s.yaml
+        dest: "{{ playbook_dir }}/.kubeconfig.raw"
+        flat: true
+    - name: Write kubeconfig locally pointing at the first server
+      delegate_to: localhost
+      become: false
+      ansible.builtin.shell: |
+        set -euo pipefail
+        mkdir -p ~/.kube
+        umask 077
+        sed \
+          -e 's#https://127.0.0.1:6443#https://{{ k3s_init_ip }}:6443#' \
+          -e 's/: default$/: homelab-k3s/' \
+          {{ playbook_dir }}/.kubeconfig.raw > ~/.kube/homelab-k3s.yaml
+        chmod 600 ~/.kube/homelab-k3s.yaml
+        rm -f {{ playbook_dir }}/.kubeconfig.raw
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+# kube-vip control-plane VIP (tls-san, rolling restart, DaemonSet, kubeconfig)
+# Run standalone as: ansible-playbook kube-vip.yml

@@ -1,0 +1,29 @@
+# secrets / state
+*.tfstate
+*.tfstate.*
+.terraform/
+*.tfvars
+!*.tfvars.example
+kubeconfig*
+*.kubeconfig
+*.env
+*.pem
+*.key
+.vault_pass*
+logs/
+tfplan
+
+# live inventory and group vars (copy from the *.example files)
+ansible/inventory.ini
+ansible/group_vars/all.yml
+
+# ansible-generated
+ansible/.k3s-token
+.kubeconfig.raw
+
+# vendor firmware (QEMU romfile only; never flash, never commit)
+*.rom
+
+# local junk
+screens/
+.DS_Store

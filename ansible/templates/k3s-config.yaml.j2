@@ -1,0 +1,6 @@
+# Managed by ansible (kube-vip.yml). Extra API certificate SANs so clients
+# can reach the cluster through the kube-vip address, not just a single node.
+tls-san:
+{% for san in k3s_tls_sans %}
+  - {{ san }}
+{% endfor %}

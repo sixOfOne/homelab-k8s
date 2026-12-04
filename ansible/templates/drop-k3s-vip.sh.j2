@@ -1,0 +1,19 @@
+#!/bin/sh
+# If k3s is stopped (KillMode=process), the kube-vip manager can be left
+# running and will put the VIP back after we delete it. Kill it first.
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+IP=/usr/sbin/ip
+[ -x "$IP" ] || IP=/bin/ip
+VIP="{{ k3s_vip }}"
+
+logger -t drop-k3s-vip "stopping leftover kube-vip manager processes, then dropping ${VIP}/32"
+pkill -f '/kube-vip manager' 2>/dev/null && logger -t drop-k3s-vip "killed leftover kube-vip" || logger -t drop-k3s-vip "no leftover kube-vip process"
+# Give the process a moment to exit and release the address
+sleep 1
+if $IP addr show dev eth0 | grep -q "${VIP}/32"; then
+  $IP addr del "${VIP}/32" dev eth0
+  logger -t drop-k3s-vip "ip addr del rc=$?"
+else
+  logger -t drop-k3s-vip "address already gone"
+fi
+exit 0

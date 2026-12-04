@@ -1,0 +1,9 @@
+# Copy this file to all.yml and adjust for your lab network.
+k3s_version: "v1.37.2+k3s1"
+k3s_vip: "10.42.0.10"
+k3s_init_ip: "10.42.0.11"
+k3s_tls_sans:
+  - "10.42.0.10"
+  - "10.42.0.11"
+  - k3s-vip
+  - k3s.lab.example

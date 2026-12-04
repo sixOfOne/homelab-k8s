@@ -1,0 +1,169 @@
+---
+# Add a kube-vip control-plane VIP and the matching k3s tls-san.
+# Rolling restart is serial: 1 so etcd always keeps a majority.
+- name: Add tls-san for the kube-vip address and rolling-restart k3s
+  hosts: k3s
+  become: true
+  serial: 1
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd:
+        daemon_reload: true
+    - name: Restart k3s
+      ansible.builtin.systemd:
+        name: k3s
+        state: restarted
+  tasks:
+    - name: Install VIP cleanup hook
+      ansible.builtin.template:
+        src: templates/drop-k3s-vip.sh.j2
+        dest: /usr/local/sbin/drop-k3s-vip.sh
+        mode: "0755"
+        owner: root
+        group: root
+
+    - name: Install k3s systemd drop-in to run the VIP cleanup hook
+      ansible.builtin.copy:
+        src: files/k3s-vip-cleanup.conf
+        dest: /etc/systemd/system/k3s.service.d/kube-vip-cleanup.conf
+        mode: "0644"
+        owner: root
+        group: root
+      notify: Reload systemd
+
+    - name: Write /etc/rancher/k3s/config.yaml (tls-san)
+      ansible.builtin.template:
+        src: templates/k3s-config.yaml.j2
+        dest: /etc/rancher/k3s/config.yaml
+        mode: "0644"
+        owner: root
+        group: root
+      notify: Restart k3s
+
+    - name: Flush handlers so certs pick up new SANs before we wait
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for this node's API port 6443
+      ansible.builtin.wait_for:
+        host: "{{ ansible_host }}"
+        port: 6443
+        delay: 5
+        timeout: 180
+
+    - name: Wait until this node is Ready
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - node
+          - "{{ inventory_hostname }}"
+          - --no-headers
+          - '-o=jsonpath={.status.conditions[?(@.type=="Ready")].status}'
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      register: node_ready
+      until: node_ready.stdout == "True"
+      retries: 36
+      delay: 5
+      changed_when: false
+
+    - name: Wait until all three nodes are Ready
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - get
+          - nodes
+          - --no-headers
+          - '-o=jsonpath={.items[*].status.conditions[?(@.type=="Ready")].status}'
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      register: ready_statuses
+      until: ready_statuses.stdout.split() | select("equalto", "True") | list | length == 3
+      retries: 36
+      delay: 5
+      changed_when: false
+
+    # k3s v1.37 etcd speaks gRPC on :2379, so HTTP /health returns 415.
+    # The API readyz check is the supported way to confirm etcd is in the serving path.
+    - name: Wait until the API readyz check passes (includes etcd)
+      ansible.builtin.command:
+        argv: [kubectl, get, "--raw=/readyz"]
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      register: readyz
+      until: readyz.stdout == "ok"
+      retries: 24
+      delay: 5
+      changed_when: false
+
+- name: Deploy kube-vip (RBAC + DaemonSet) and point kubeconfig at the VIP
+  hosts: k3s_init
+  become: true
+  tasks:
+    - name: Install kube-vip RBAC on all servers' auto-deploy directory
+      ansible.builtin.copy:
+        src: manifests/kube-vip-rbac.yaml
+        dest: /var/lib/rancher/k3s/server/manifests/kube-vip-rbac.yaml
+        mode: "0644"
+        owner: root
+        group: root
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['k3s'] }}"
+
+    - name: Install kube-vip DaemonSet manifest on all servers
+      ansible.builtin.template:
+        src: templates/kube-vip-ds.yaml.j2
+        dest: /var/lib/rancher/k3s/server/manifests/kube-vip-ds.yaml
+        mode: "0644"
+        owner: root
+        group: root
+      delegate_to: "{{ item }}"
+      loop: "{{ groups['k3s'] }}"
+
+    - name: Wait until three kube-vip pods are Running
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - -n
+          - kube-system
+          - get
+          - pods
+          - -l
+          - app.kubernetes.io/name=kube-vip-ds
+          - --no-headers
+          - '-o=jsonpath={.items[*].status.phase}'
+      environment:
+        KUBECONFIG: /etc/rancher/k3s/k3s.yaml
+      register: kv_phases
+      until: kv_phases.stdout.split() | select("equalto", "Running") | list | length == 3
+      retries: 36
+      delay: 5
+      changed_when: false
+
+    - name: Wait until the VIP answers on port 6443
+      ansible.builtin.wait_for:
+        host: "{{ k3s_vip }}"
+        port: 6443
+        timeout: 90
+
+    - name: Backup and rewrite local kubeconfig to the VIP
+      delegate_to: localhost
+      become: false
+      ansible.builtin.shell: |
+        set -euo pipefail
+        umask 077
+        src="$HOME/.kube/homelab-k3s.yaml"
+        ts=$(date +%Y%m%d-%H%M%S)
+        cp -p "$src" "$src.bak-$ts"
+        chmod 600 "$src.bak-$ts"
+        cp -p "$src" "$src.bak-before-kube-vip"
+        chmod 600 "$src.bak-before-kube-vip"
+        tmp=$(mktemp)
+        sed -e 's#https://{{ k3s_init_ip }}:6443#https://{{ k3s_vip }}:6443#' \
+            -e 's#https://127.0.0.1:6443#https://{{ k3s_vip }}:6443#' "$src" > "$tmp"
+        chmod 600 "$tmp"
+        mv "$tmp" "$src"
+        chmod 600 "$src"
+      args:
+        executable: /bin/bash
+      changed_when: true
