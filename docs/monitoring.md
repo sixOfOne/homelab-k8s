@@ -9,11 +9,14 @@ Everything lives in `monitoring/`:
 | File | What it is |
 | --- | --- |
 | `values.yaml` | Settings for the kube-prometheus-stack Helm chart |
-| `install.sh` | Installs or upgrades everything (chart pinned to 94.5.0) |
+| `install.sh` | Installs or upgrades everything (chart pinned to 94.5.0); builds the Alertmanager credentials Secret from key files |
 | `kustomization.yaml` | Applies the extra manifests and turns dashboard JSON into ConfigMaps |
 | `manifests/traefik-podmonitor.yaml` | Tells Prometheus to scrape Traefik |
-| `manifests/dutch-blitz-rules.yaml` | Alert rules (backup stale, site down, tunnel degraded) |
+| `manifests/dutch-blitz-rules.yaml` | Alert rules (backups, site down, tunnel) with severities |
 | `dashboards/dutch-blitz-mission-control.json` | The custom dashboard |
+
+`scripts/homelab-sleep` and `scripts/homelab-wake` (symlinked into
+`~/.local/bin`) power the lab down and up safely, see "On call".
 
 The cloudflared PodMonitor lives with the cloudflared manifests in the
 dutch-blitz repo (`k8s/cloudflared/podmonitor.yaml`).
@@ -65,9 +68,9 @@ this Helm release.
   replace the JSON in `dashboards/`, and `kubectl apply -k monitoring/`.
   UI edits alone vanish when the pod restarts (Grafana has no PVC on purpose).
 
-**Alerts.** There is no Alertmanager and no notifications. Rules still
-evaluate in Prometheus; see them in Grafana under *Alerting → Alert rules*
-and on the Mission Control "Red alert board".
+**Alerts.** Prometheus evaluates alert rules; Alertmanager decides who hears
+about them. See "On call" below. Rules also show in Grafana under
+*Alerting -> Alert rules* and on the Mission Control "Red alert board".
 
 ## k3s quirks
 
@@ -126,6 +129,140 @@ kubectl -n monitoring port-forward svc/kps-prometheus 9090:9090
 # then open http://localhost:9090  (Status -> Targets shows every scrape)
 ```
 
+## On call: pages to your phone
+
+The goal: if something breaks, your phone buzzes; if the *alerting itself*
+breaks, your phone buzzes too.
+
+```
+Prometheus rules --firing--> Alertmanager --> Pushover  --> phone (critical = emergency, warning = normal)
+Watchdog (always firing) --> Alertmanager --every 5m--> Healthchecks.io --silence for too long--> Pushover --> phone
+```
+
+### Severity map
+
+| Severity | Alerts (ours) | Pushover | Behaviour |
+| --- | --- | --- | --- |
+| `critical` | `DutchBlitzDown` (no ready pod 10m), `DutchBlitzTunnelDown` (no Cloudflare edge connections 10m), `DutchBlitzBackupFailingForHours` (no successful backup for 3h); plus the chart's own critical rules (API server/kubelet down, disks nearly full, certs about to expire, ...) | priority **2** (emergency) | Sound `siren`, re-notifies every 60s for up to 1h until you tap *Acknowledge* in the Pushover app. Bypasses quiet hours and silent mode. |
+| `warning` | `DutchBlitzBackupStale` (no backup for 45m), `DutchBlitzBackupMissing`, `DutchBlitzBackupJobFailed`, `CloudflareTunnelDegraded` (fewer than 8 edge connections); plus the chart's warning rules (pod crash-looping, node memory/disk getting tight, ...) | priority **0** (normal) | One notification, repeated at most every 12h while it keeps firing. |
+| `info`, none | e.g. `CPUThrottlingHigh`, `InfoInhibitor` | none | Dropped (they still show in Grafana). |
+
+Resolved notifications go to Pushover too, always at priority 0 (a resolved
+message at priority 2 would start a *new* emergency). Note that a resolved
+alert does not cancel a Pushover emergency that is already retrying; tap
+*Acknowledge* in the app. A critical alert suppresses the warning with the
+same `alertname` and `namespace` (inhibit rule), so you get one page, not two.
+Alerts are grouped by `alertname` + `namespace`, waiting 30s to batch up
+related ones.
+
+Pushover facts: retry must be at least 30s and expire at most 3h; emergency
+alerts need `retry` and `expire`, which is why the critical receiver sets
+`retry: 60s`, `expire: 1h`.
+
+### Where the config lives, and the secrets
+
+- Routing, receivers and the inhibit rule: `alertmanager.config` in
+  `monitoring/values.yaml`. It contains **no keys**.
+- Keys come from four single-line files on the Mac, each `chmod 600`, never
+  committed: `~/.config/homelab-k8s/pushover-user-key`, `pushover-app-token`,
+  `healthchecks-ping-url` (the full `https://hc-ping.com/<uuid>`) and
+  `healthchecks-api-key` (read-write project key; used only by the scripts).
+- `install.sh` copies the first three into the Kubernetes Secret
+  `alertmanager-credentials`. The chart mounts it into Alertmanager at
+  `/etc/alertmanager/secrets/alertmanager-credentials/`, and the config points
+  at those files with `user_key_file`, `token_file` and `url_file`.
+- Rotating a key: overwrite the file, run `./monitoring/install.sh` again, then
+  `kubectl -n monitoring rollout restart statefulset alertmanager-kps-alertmanager`.
+
+### The dead man's switch
+
+If Prometheus, Alertmanager, the cluster or your internet dies, *nothing*
+alerts, because the alerter is dead. The fix is an alert that is **always**
+firing: the chart's `Watchdog` rule. Alertmanager routes it to a webhook that
+POSTs to your Healthchecks.io ping URL every ~5 minutes (`repeat_interval: 5m`).
+Healthchecks expects a ping within its schedule; if pings stop it marks the
+check *down* and its own Pushover integration pages you from outside your house.
+
+In Healthchecks, set the check to **period 10 minutes, grace 10 minutes**
+(pings every 5, so one or two can be lost), and add a **Pushover integration**
+(Integrations -> Add -> Pushover) at *Emergency* or *High* priority, so a dead
+pipeline is just as loud as a critical alert.
+
+### Pause and auto-resume (planned downtime)
+
+Turning the lab off also stops the pings, which would page you. So:
+
+```
+homelab-sleep            # pause the check, verify, shut pve1 down, wait for the iDRAC to say OFF
+homelab-sleep --dry-run  # show what it would do; changes nothing
+homelab-sleep --force    # shut down even if the pause could not be confirmed
+homelab-wake             # iDRAC power-up, wait for ssh + 3 Ready nodes, show the check status
+```
+
+- `homelab-sleep` calls the Healthchecks API (`POST /api/v3/checks/<uuid>/pause`,
+  uuid taken from the ping URL) and checks that the status really is `paused`.
+  If it cannot, it refuses to shut down (unless `--force`).
+- There is no "resume" step. Healthchecks automatically un-pauses a check when
+  a ping arrives, so the first Watchdog ping after Prometheus is back resumes it.
+  After a wake, rules that could trip during boot are held back
+  (`DutchBlitzDown` needs 10 minutes, backup rules wait 20 minutes after
+  Prometheus starts).
+- Manual: `homelab-wake --status` prints the check's status and last ping.
+
+The scripts live in `scripts/` and are symlinked into `~/.local/bin` (already
+on your PATH). They read the two Healthchecks key files and never print them.
+
+### Silencing alerts (Alertmanager)
+
+A silence mutes matching alerts for a while without changing any rules. Use it
+before planned work.
+
+- Grafana: *Alerting -> Silences -> Add silence* (uses the Alertmanager data source).
+- Alertmanager UI: `kubectl -n monitoring port-forward svc/kps-alertmanager 9093:9093`, open
+  http://localhost:9093 -> *Silences* -> *New Silence*.
+- CLI (from inside the cluster, no port-forward needed):
+
+```
+kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- \
+  amtool silence add alertname=KubePodCrashLooping namespace=dutch-blitz \
+  --duration=2h --comment="deploying" --author=jeremy --alertmanager.url=http://localhost:9093
+kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- \
+  amtool silence query --alertmanager.url=http://localhost:9093
+```
+
+Silences live on Alertmanager's 1 GiB local-path volume, so they survive restarts.
+Do **not** silence `Watchdog`; pause the check with `homelab-sleep` instead.
+
+### Tuning choices for k3s
+
+- The controller-manager/scheduler/proxy/etcd rules are off (nothing to scrape).
+- The chart's `KubeJobFailed` is off: the backup CronJob keeps its last 3 failed
+  Jobs, so it would keep firing after a backup recovered. `DutchBlitzBackupJobFailed`
+  replaces it and clears on the next successful backup.
+- Chart `critical` alerts are paging-worthy but rare on a healthy 3-node
+  cluster. If one turns out to be noisy, either add a silence or lower it in
+  `values.yaml` by routing that `alertname` to the warning receiver.
+
+### How to test
+
+1. **Normal-priority Pushover** (never test emergencies): fire a short-lived warning.
+   ```
+   kubectl -n monitoring exec alertmanager-kps-alertmanager-0 -c alertmanager -- \
+     amtool alert add PagingTest severity=warning namespace=monitoring \
+     --annotation=summary="Test page, ignore" --end=$(date -u -v+3M +%Y-%m-%dT%H:%M:%SZ) \
+     --alertmanager.url=http://localhost:9093
+   ```
+   Within about 30 seconds Pushover shows "Warning: PagingTest". It ends itself
+   after 3 minutes and you get a "Resolved" note. (`date -v` is the macOS form.)
+2. **Routing without sending anything:** `amtool config routes test --config.file=<rendered config> severity=critical alertname=X`
+   prints the receiver that would be used.
+3. **Dead man's switch:** `homelab-wake --status` should show `status=up` and a
+   `last_ping` under ~6 minutes ago. To see it page, stop Alertmanager for >20
+   minutes with the check un-paused (`kubectl -n monitoring scale statefulset alertmanager-kps-alertmanager --replicas=0`,
+   then back to 1) and watch Healthchecks mark it down.
+4. **Scripts:** `homelab-sleep --dry-run` and `homelab-wake --dry-run` read the
+   iDRAC power state and the check status and change nothing.
+
 ## Install / upgrade
 
 ```
@@ -140,6 +277,7 @@ kubectl apply -k ~/Developer/dutch-blitz/k8s/cloudflared   # cloudflared PodMoni
 export KUBECONFIG=~/.kube/homelab-k3s.yaml
 # Remove our extras, then the chart
 kubectl delete -k monitoring/
+kubectl -n monitoring delete secret alertmanager-credentials grafana-admin
 kubectl -n cloudflared delete podmonitor cloudflared
 helm uninstall kps -n monitoring
 # Helm leaves the CRDs and the Prometheus PVC behind on purpose:

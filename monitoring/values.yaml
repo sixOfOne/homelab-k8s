@@ -27,20 +27,112 @@ defaultRules:
     kubeSchedulerRecording: false
     kubeProxy: false
     windows: false
-    # No Alertmanager, so its own rules would only ever be noise.
-    alertmanager: false
   disabled:
-    # Always-firing heartbeat meant for an external dead-man's switch.
-    Watchdog: true
-    # Alertmanager is off on purpose.
-    PrometheusNotConnectedToAlertmanagers: true
-    InfoInhibitor: true
+    # The backup CronJob keeps failed Jobs in its history (failedJobsHistoryLimit
+    # 3), so the generic KubeJobFailed alert would keep firing long after a
+    # backup has recovered. DutchBlitzBackup* in manifests/dutch-blitz-rules.yaml
+    # covers the only CronJob in the cluster and clears when a backup succeeds.
+    KubeJobFailed: true
 
-# --- Alertmanager: off. No external notifications. ---------------------------
-# Alerts still evaluate in Prometheus and show up in Grafana (Alerting ->
-# Alert rules, and the ALERTS metric).
+# --- Alertmanager: pages Jeremy through Pushover ------------------------------
+# Routing lives in alertmanager.config below. It contains NO credentials:
+# Alertmanager reads them from files mounted from the Secret
+# "alertmanager-credentials", which install.sh builds from key files on the
+# Mac (see docs/monitoring.md). Severity map:
+#   critical -> Pushover priority 2 (emergency, repeats until acknowledged)
+#   warning  -> Pushover priority 0 (normal)
+#   Watchdog -> Healthchecks.io ping every ~5 minutes (dead man's switch)
+#   info/none -> dropped
 alertmanager:
-  enabled: false
+  enabled: true
+  alertmanagerSpec:
+    replicas: 1
+    retention: 120h
+    # Silences and notification state live here, so a pod restart does not
+    # un-silence everything.
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 1Gi
+    # Mounted at /etc/alertmanager/secrets/alertmanager-credentials/<key>
+    secrets:
+      - alertmanager-credentials
+    resources:
+      requests:
+        cpu: 10m
+        memory: 48Mi
+      limits:
+        memory: 192Mi
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: "null"
+      group_by: ["alertname", "namespace"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 12h
+      routes:
+        # Dead man's switch: Watchdog always fires, so a ping every ~5m proves
+        # Prometheus -> Alertmanager -> internet is alive. If pings stop,
+        # Healthchecks.io pages instead.
+        - receiver: healthchecks-watchdog
+          matchers:
+            - alertname = "Watchdog"
+          group_wait: 0s
+          group_interval: 1m
+          repeat_interval: 5m
+        - receiver: pushover-critical
+          matchers:
+            - severity = "critical"
+          group_wait: 30s
+          # The emergency itself repeats every 60s for up to 1h until
+          # acknowledged; this only re-sends if it is still firing after that.
+          repeat_interval: 3h
+        - receiver: pushover-warning
+          matchers:
+            - severity = "warning"
+          repeat_interval: 12h
+        # severity=info and severity=none (InfoInhibitor) fall through to "null".
+    inhibit_rules:
+      # A critical alert hides the warning version of the same alert.
+      - source_matchers:
+          - severity = "critical"
+        target_matchers:
+          - severity = "warning"
+        equal: ["alertname", "namespace"]
+    receivers:
+      - name: "null"
+      - name: pushover-critical
+        pushover_configs:
+          - user_key_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-user-key
+            token_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-app-token
+            send_resolved: true
+            # Emergency while firing; the "resolved" message is a normal
+            # priority note (priority 2 would start a new emergency).
+            priority: '{{ if eq .Status "firing" }}2{{ else }}0{{ end }}'
+            retry: 60s
+            expire: 1h
+            sound: siren
+            title: '{{ if eq .Status "firing" }}CRITICAL{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }}'
+            url: http://grafana.10.42.0.11.nip.io/alerting/list
+      - name: pushover-warning
+        pushover_configs:
+          - user_key_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-user-key
+            token_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-app-token
+            send_resolved: true
+            priority: "0"
+            title: '{{ if eq .Status "firing" }}Warning{{ else }}Resolved{{ end }}: {{ .CommonLabels.alertname }}'
+            url: http://grafana.10.42.0.11.nip.io/alerting/list
+      - name: healthchecks-watchdog
+        webhook_configs:
+          - url_file: /etc/alertmanager/secrets/alertmanager-credentials/healthchecks-ping-url
+            send_resolved: false
+            max_alerts: 1
 
 # --- Prometheus --------------------------------------------------------------
 prometheus:
@@ -137,10 +229,6 @@ grafana:
       folderAnnotation: grafana_folder
       provider:
         foldersFromFilesStructure: true
-    datasources:
-      # Alertmanager is off, so don't provision a data source that can't connect.
-      alertmanager:
-        enabled: false
   resources:
     requests:
       cpu: 50m

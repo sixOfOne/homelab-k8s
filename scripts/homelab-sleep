@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# homelab-sleep: pause the Healthchecks dead man's switch, then power off pve1.
+#
+#   homelab-sleep [--dry-run] [--force] [-h]
+#
+# 1. Pauses the Healthchecks check (so the missing Watchdog pings do not page).
+# 2. Verifies it is really paused.
+# 3. ssh pve1 'sudo -n /sbin/shutdown -h now' (Proxmox stops the k3s VMs).
+# 4. Waits for the iDRAC to report the server OFF.
+#
+# Refuses to shut down if the pause fails or cannot be verified, unless --force.
+# Wake with homelab-wake; the first Watchdog ping auto-resumes the check.
+# Reads (never prints): ~/.config/homelab-k8s/healthchecks-ping-url and
+# healthchecks-api-key. Works on macOS bash 3.2.
+set -uo pipefail
+
+CFG="${HOMELAB_CFG:-$HOME/.config/homelab-k8s}"
+DRY=0; FORCE=0
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY=1 ;;
+    --force) FORCE=1 ;;
+    -h|--help) sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
+
+say()  { printf '%s\n' "$*"; }
+fail() { printf 'ERROR: %s\n' "$*" >&2; }
+run()  { if [ "$DRY" = 1 ]; then say "[dry-run] would run: $*"; else "$@"; fi; }
+
+idrac_status() {
+  SSH_ASKPASS="$CFG/idrac-askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+    ssh -o ConnectTimeout=10 -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    idrac racadm serveraction powerstatus 2>/dev/null | tr -d '\r' | grep -i "server power" | head -1
+}
+
+# Healthchecks API call; the API key goes through curl's stdin config, never argv.
+hc_api() { # method path
+  local key
+  key=$(tr -d '[:space:]' < "$CFG/healthchecks-api-key")
+  printf 'header = "X-Api-Key: %s"\n' "$key" |
+    curl -sS --max-time 20 -K - -X "$1" "https://healthchecks.io/api/v3/$2"
+}
+hc_status() { # prints status string or empty
+  hc_api GET "checks/$UUID" | python3 -c 'import json,sys
+try: print(json.load(sys.stdin).get("status",""))
+except Exception: print("")'
+}
+
+# --- preflight --------------------------------------------------------------
+PAUSE_OK=0
+if [ ! -s "$CFG/healthchecks-ping-url" ] || [ ! -s "$CFG/healthchecks-api-key" ]; then
+  fail "missing $CFG/healthchecks-ping-url or healthchecks-api-key"
+  PREFLIGHT_BAD=1
+else
+  UUID=$(tr -d '[:space:]' < "$CFG/healthchecks-ping-url" | sed 's:/*$::' | awk -F/ '{print $NF}')
+  case "$UUID" in
+    ????????-????-????-????-????????????) ;;
+    *) fail "could not read a check UUID from healthchecks-ping-url"; PREFLIGHT_BAD=1 ;;
+  esac
+fi
+PREFLIGHT_BAD=${PREFLIGHT_BAD:-0}
+
+# --- 1+2. pause and verify ----------------------------------------------------
+if [ "$PREFLIGHT_BAD" = 0 ]; then
+  before=$(hc_status)
+  say "Healthchecks check status now: ${before:-unknown}"
+  if [ "$DRY" = 1 ]; then
+    say "[dry-run] would POST /api/v3/checks/<uuid>/pause, then verify status == paused"
+    [ -n "$before" ] && PAUSE_OK=1
+  else
+    resp=$(hc_api POST "checks/$UUID/pause" 2>&1) || true
+    after=$(hc_status)
+    if [ "$after" = "paused" ]; then
+      say "Healthchecks check paused and verified."
+      PAUSE_OK=1
+    else
+      fail "pause not confirmed (status after pause: ${after:-unknown})"
+    fi
+  fi
+fi
+
+if [ "$PAUSE_OK" != 1 ] && [ "$DRY" != 1 ]; then
+  if [ "$FORCE" = 1 ]; then
+    say "WARNING: continuing without a confirmed pause because of --force. Healthchecks will page when pings stop."
+  else
+    fail "refusing to shut down pve1 without a confirmed pause. Fix it, or use --force."
+    exit 1
+  fi
+elif [ "$PAUSE_OK" != 1 ]; then
+  say "[dry-run] NOTE: a real run would refuse to shut down here (use --force to override)."
+fi
+
+# --- 3. shutdown --------------------------------------------------------------
+if [ "$DRY" = 1 ]; then
+  if ssh -o BatchMode=yes -o ConnectTimeout=8 pve1 'sudo -n -l /sbin/shutdown >/dev/null 2>&1'; then
+    say "[dry-run] pve1 reachable and passwordless sudo for /sbin/shutdown is allowed."
+  else
+    say "[dry-run] WARNING: cannot confirm ssh pve1 + sudo -n /sbin/shutdown."
+  fi
+  say "[dry-run] would run: ssh pve1 'sudo -n /sbin/shutdown -h now'"
+  say "[dry-run] iDRAC says now: $(idrac_status)"
+  say "[dry-run] would wait up to 10 minutes for the iDRAC to show OFF"
+  exit 0
+fi
+
+say "Shutting down pve1 ..."
+ssh -o BatchMode=yes -o ConnectTimeout=10 pve1 'sudo -n /sbin/shutdown -h now' || \
+  say "(ssh returned non-zero; that is normal when the host drops the connection. Checking the iDRAC.)"
+
+# --- 4. wait for OFF --------------------------------------------------------
+say "Waiting for the iDRAC to report OFF (up to 10 min) ..."
+i=0
+while [ $i -lt 60 ]; do
+  st=$(idrac_status)
+  case "$st" in
+    *OFF*) say "iDRAC: $st"; say "pve1 is powered off. Wake it with homelab-wake."; exit 0 ;;
+  esac
+  sleep 10; i=$((i+1))
+done
+fail "iDRAC did not report OFF within 10 minutes (last: ${st:-no answer}). The check is still paused."
+exit 1

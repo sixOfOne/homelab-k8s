@@ -1,0 +1,81 @@
+#!/usr/bin/env bash
+# homelab-wake: power pve1 on through the iDRAC and wait until the k3s cluster is ready.
+#
+#   homelab-wake [--dry-run] [--no-wait] [--status] [-h]
+#
+# No Healthchecks call is needed: the first Watchdog ping after the cluster is
+# back auto-resumes the paused check. --status (or the end of a normal run)
+# shows the check status if the key files exist.
+# Needs ~/.config/homelab-k8s/idrac-askpass.sh; kubectl + ~/.kube/homelab-k3s.yaml
+# for the readiness wait. Works on macOS bash 3.2.
+set -uo pipefail
+
+CFG="${HOMELAB_CFG:-$HOME/.config/homelab-k8s}"
+export KUBECONFIG="${KUBECONFIG:-$HOME/.kube/homelab-k3s.yaml}"
+DRY=0; NOWAIT=0; STATUS_ONLY=0
+for a in "$@"; do
+  case "$a" in
+    --dry-run) DRY=1 ;;
+    --no-wait) NOWAIT=1 ;;
+    --status) STATUS_ONLY=1 ;;
+    -h|--help) sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    *) echo "unknown option: $a" >&2; exit 2 ;;
+  esac
+done
+
+say() { printf '%s\n' "$*"; }
+idrac() { # racadm args...
+  SSH_ASKPASS="$CFG/idrac-askpass.sh" SSH_ASKPASS_REQUIRE=force DISPLAY=:0 \
+    ssh -o ConnectTimeout=10 -o PreferredAuthentications=password -o PubkeyAuthentication=no \
+    idrac racadm "$@" 2>/dev/null | tr -d '\r'
+}
+hc_show() {
+  if [ -s "$CFG/healthchecks-ping-url" ] && [ -s "$CFG/healthchecks-api-key" ]; then
+    local uuid key
+    uuid=$(tr -d '[:space:]' < "$CFG/healthchecks-ping-url" | sed 's:/*$::' | awk -F/ '{print $NF}')
+    key=$(tr -d '[:space:]' < "$CFG/healthchecks-api-key")
+    printf 'header = "X-Api-Key: %s"\n' "$key" |
+      curl -sS --max-time 20 -K - "https://healthchecks.io/api/v3/checks/$uuid" |
+      python3 -c 'import json,sys
+d=json.load(sys.stdin); print("Healthchecks: status=%s last_ping=%s" % (d.get("status"), d.get("last_ping")))' 2>/dev/null \
+      || say "Healthchecks: could not read status"
+  else
+    say "Healthchecks: key files not present, skipping status"
+  fi
+}
+
+if [ "$STATUS_ONLY" = 1 ]; then hc_show; exit 0; fi
+
+st=$(idrac serveraction powerstatus | grep -i "server power" | head -1)
+say "iDRAC: ${st:-no answer}"
+case "$st" in
+  *ON*) say "pve1 is already on." ;;
+  *OFF*)
+    if [ "$DRY" = 1 ]; then say "[dry-run] would run: racadm serveraction powerup"
+    else say "Powering up ..."; idrac serveraction powerup | head -2; fi ;;
+  *) say "Could not read the power state; not powering anything."; exit 1 ;;
+esac
+
+if [ "$DRY" = 1 ]; then
+  say "[dry-run] would wait (up to 15 min) for pve1 ssh and 3 Ready k3s nodes, then show the Healthchecks status"
+  hc_show; exit 0
+fi
+[ "$NOWAIT" = 1 ] && { say "Not waiting (--no-wait)."; exit 0; }
+
+say "Waiting for pve1 to answer ssh ..."
+i=0
+until ssh -o BatchMode=yes -o ConnectTimeout=5 pve1 true >/dev/null 2>&1; do
+  i=$((i+1)); [ $i -gt 90 ] && { say "pve1 did not answer ssh within 15 minutes."; exit 1; }
+  sleep 10
+done
+say "pve1 is up. Waiting for 3 Ready k3s nodes ..."
+i=0
+while :; do
+  ready=$(kubectl get nodes --no-headers 2>/dev/null | awk '$2=="Ready"' | wc -l | tr -d ' ')
+  [ "$ready" = 3 ] && break
+  i=$((i+1)); [ $i -gt 90 ] && { say "Only ${ready:-0} nodes Ready after 15 minutes."; exit 1; }
+  sleep 10
+done
+say "All 3 nodes Ready."
+say "The Watchdog resumes the Healthchecks check within a few minutes of Prometheus starting."
+hc_show
