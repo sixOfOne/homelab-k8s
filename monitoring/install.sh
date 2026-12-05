@@ -77,5 +77,11 @@ fi
 helm upgrade --install kps prometheus-community/kube-prometheus-stack \
   --version "$CHART_VERSION" -n "$NS" "${helm_args[@]}" --wait --timeout 10m
 
+# The config reloader did not pick up the new route on 2026-12-04 (Watchdog
+# stayed on "null" until a restart), so restart Alertmanager to be sure the
+# current config and credential files are live. Silences persist on its PVC.
+kubectl -n "$NS" rollout restart statefulset/alertmanager-kps-alertmanager
+kubectl -n "$NS" rollout status statefulset/alertmanager-kps-alertmanager --timeout=180s
+
 # Traefik PodMonitor, alert rules and the custom dashboards.
 kubectl apply -k .
