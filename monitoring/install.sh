@@ -24,28 +24,58 @@ if ! kubectl -n "$NS" get secret grafana-admin >/dev/null 2>&1; then
     --from-file=admin-password="$PW_FILE"
 fi
 
-# Alertmanager credentials: Pushover keys and the Healthchecks ping URL come
-# from single-line 600 files on this Mac and go straight into one Secret that
-# Alertmanager mounts. Whitespace is stripped; nothing is printed.
-for f in pushover-user-key pushover-app-token healthchecks-ping-url; do
+# Alertmanager credentials: Pushover keys (and, when valid, the Healthchecks
+# ping URL) come from single-line 600 files on this Mac and go straight into
+# one Secret that Alertmanager mounts. Whitespace is stripped; nothing is printed.
+for f in pushover-user-key pushover-app-token; do
   [[ -s "$CFG/$f" ]] || { echo "missing $CFG/$f (see docs/monitoring.md, On call)" >&2; exit 1; }
 done
 tmp=$(umask 077; mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for f in pushover-user-key pushover-app-token healthchecks-ping-url; do
+from_files=(
+  --from-file=pushover-user-key="$tmp/pushover-user-key"
+  --from-file=pushover-app-token="$tmp/pushover-app-token"
+)
+for f in pushover-user-key pushover-app-token; do
   tr -d '[:space:]' < "$CFG/$f" > "$tmp/$f"
 done
+
+# A valid ping URL is https://hc-ping.com/<uuid>. Anything else (missing,
+# empty, or a leftover key) keeps Watchdog on the null receiver.
+HC_OK=0
+if [[ -s "$CFG/healthchecks-ping-url" ]]; then
+  tr -d '[:space:]' < "$CFG/healthchecks-ping-url" > "$tmp/healthchecks-ping-url"
+  if grep -qE '^https://hc-ping\.com/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' \
+      "$tmp/healthchecks-ping-url"; then
+    from_files+=(--from-file=healthchecks-ping-url="$tmp/healthchecks-ping-url")
+    HC_OK=1
+  fi
+fi
+
 kubectl -n "$NS" create secret generic alertmanager-credentials \
-  --from-file=pushover-user-key="$tmp/pushover-user-key" \
-  --from-file=pushover-app-token="$tmp/pushover-app-token" \
-  --from-file=healthchecks-ping-url="$tmp/healthchecks-ping-url" \
-  --dry-run=client -o yaml | kubectl apply -f - >/dev/null
-echo "alertmanager-credentials secret applied"
+  "${from_files[@]}" --dry-run=client -o yaml | kubectl apply -f - >/dev/null
+# kubectl apply may keep a stale ping-URL key; drop it until the file is valid.
+if [[ "$HC_OK" != 1 ]]; then
+  kubectl -n "$NS" get secret alertmanager-credentials -o json \
+    | python3 -c 'import json,sys; d=json.load(sys.stdin); d.get("data",{}).pop("healthchecks-ping-url", None); d.pop("resourceVersion", None); json.dump(d, sys.stdout)' \
+    | kubectl apply -f - >/dev/null
+  echo "alertmanager-credentials secret applied (Pushover only)"
+  echo "Healthchecks dead man's switch: OFF (Watchdog -> null)."
+  echo "When healthchecks-ping-url is a full https://hc-ping.com/<uuid> URL"
+  echo "and healthchecks-api-key is a project API key, re-run this script."
+else
+  echo "alertmanager-credentials secret applied (Pushover + Healthchecks)"
+  echo "Healthchecks dead man's switch: ON"
+fi
 
 helm repo add prometheus-community https://prometheus-community.github.io/helm-charts >/dev/null 2>&1 || true
 helm repo update prometheus-community >/dev/null
+helm_args=(-f values.yaml)
+if [[ "$HC_OK" = 1 ]]; then
+  helm_args+=(-f values-healthchecks.yaml)
+fi
 helm upgrade --install kps prometheus-community/kube-prometheus-stack \
-  --version "$CHART_VERSION" -n "$NS" -f values.yaml --wait --timeout 10m
+  --version "$CHART_VERSION" -n "$NS" "${helm_args[@]}" --wait --timeout 10m
 
 # Traefik PodMonitor, alert rules and the custom dashboards.
 kubectl apply -k .

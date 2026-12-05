@@ -41,7 +41,8 @@ defaultRules:
 # Mac (see docs/monitoring.md). Severity map:
 #   critical -> Pushover priority 2 (emergency, repeats until acknowledged)
 #   warning  -> Pushover priority 0 (normal)
-#   Watchdog -> Healthchecks.io ping every ~5 minutes (dead man's switch)
+#   Watchdog -> "null" until Healthchecks files are valid; then install.sh
+#                also applies values-healthchecks.yaml (webhook every ~5m)
 #   info/none -> dropped
 alertmanager:
   enabled: true
@@ -77,15 +78,12 @@ alertmanager:
       group_interval: 5m
       repeat_interval: 12h
       routes:
-        # Dead man's switch: Watchdog always fires, so a ping every ~5m proves
-        # Prometheus -> Alertmanager -> internet is alive. If pings stop,
-        # Healthchecks.io pages instead.
-        - receiver: healthchecks-watchdog
+        # Watchdog is always firing. Until Healthchecks is configured, send
+        # it nowhere so Alertmanager does not retry a bad webhook. install.sh
+        # overlays values-healthchecks.yaml once the ping URL validates.
+        - receiver: "null"
           matchers:
             - alertname = "Watchdog"
-          group_wait: 0s
-          group_interval: 1m
-          repeat_interval: 5m
         - receiver: pushover-critical
           matchers:
             - severity = "critical"
@@ -128,11 +126,6 @@ alertmanager:
             priority: "0"
             title: '{{ if eq .Status "firing" }}Warning{{ else }}Resolved{{ end }}: {{ .CommonLabels.alertname }}'
             url: http://grafana.10.42.0.11.nip.io/alerting/list
-      - name: healthchecks-watchdog
-        webhook_configs:
-          - url_file: /etc/alertmanager/secrets/alertmanager-credentials/healthchecks-ping-url
-            send_resolved: false
-            max_alerts: 1
 
 # --- Prometheus --------------------------------------------------------------
 prometheus:

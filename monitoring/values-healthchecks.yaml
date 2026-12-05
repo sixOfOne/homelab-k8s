@@ -1,0 +1,50 @@
+# Overlay applied by install.sh only when healthchecks-ping-url is a real
+# https://hc-ping.com/<uuid> URL. Helm replaces the routes and receivers
+# arrays, so this file restates the Pushover routes as well.
+# Re-run ./monitoring/install.sh after fixing the Healthchecks files; that
+# is the only step needed to turn the dead man's switch on.
+alertmanager:
+  config:
+    route:
+      routes:
+        - receiver: healthchecks-watchdog
+          matchers:
+            - alertname = "Watchdog"
+          group_wait: 0s
+          group_interval: 1m
+          repeat_interval: 5m
+        - receiver: pushover-critical
+          matchers:
+            - severity = "critical"
+          group_wait: 30s
+          repeat_interval: 3h
+        - receiver: pushover-warning
+          matchers:
+            - severity = "warning"
+          repeat_interval: 12h
+    receivers:
+      - name: "null"
+      - name: pushover-critical
+        pushover_configs:
+          - user_key_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-user-key
+            token_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-app-token
+            send_resolved: true
+            priority: '{{ if eq .Status "firing" }}2{{ else }}0{{ end }}'
+            retry: 60s
+            expire: 1h
+            sound: siren
+            title: '{{ if eq .Status "firing" }}CRITICAL{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }}'
+            url: http://grafana.10.42.0.11.nip.io/alerting/list
+      - name: pushover-warning
+        pushover_configs:
+          - user_key_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-user-key
+            token_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-app-token
+            send_resolved: true
+            priority: "0"
+            title: '{{ if eq .Status "firing" }}Warning{{ else }}Resolved{{ end }}: {{ .CommonLabels.alertname }}'
+            url: http://grafana.10.42.0.11.nip.io/alerting/list
+      - name: healthchecks-watchdog
+        webhook_configs:
+          - url_file: /etc/alertmanager/secrets/alertmanager-credentials/healthchecks-ping-url
+            send_resolved: false
+            max_alerts: 1

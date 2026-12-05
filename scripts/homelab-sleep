@@ -54,10 +54,19 @@ if [ ! -s "$CFG/healthchecks-ping-url" ] || [ ! -s "$CFG/healthchecks-api-key" ]
   fail "missing $CFG/healthchecks-ping-url or healthchecks-api-key"
   PREFLIGHT_BAD=1
 else
-  UUID=$(tr -d '[:space:]' < "$CFG/healthchecks-ping-url" | sed 's:/*$::' | awk -F/ '{print $NF}')
-  case "$UUID" in
-    ????????-????-????-????-????????????) ;;
-    *) fail "could not read a check UUID from healthchecks-ping-url"; PREFLIGHT_BAD=1 ;;
+  URL=$(tr -d '[:space:]' < "$CFG/healthchecks-ping-url")
+  UUID=$(printf '%s' "$URL" | sed 's:/*$::' | awk -F/ '{print $NF}')
+  case "$URL" in
+    https://hc-ping.com/????????-????-????-????-????????????)
+      case "$UUID" in
+        ????????-????-????-????-????????????) ;;
+        *) fail "could not read a check UUID from healthchecks-ping-url"; PREFLIGHT_BAD=1 ;;
+      esac
+      ;;
+    *)
+      fail "healthchecks-ping-url is not a full https://hc-ping.com/<uuid> URL. Fix the file (and healthchecks-api-key), then re-run. Refusing to pause or shut down unless you pass --force."
+      PREFLIGHT_BAD=1
+      ;;
   esac
 fi
 PREFLIGHT_BAD=${PREFLIGHT_BAD:-0}

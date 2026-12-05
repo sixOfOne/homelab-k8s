@@ -167,10 +167,17 @@ alerts need `retry` and `expire`, which is why the critical receiver sets
   committed: `~/.config/homelab-k8s/pushover-user-key`, `pushover-app-token`,
   `healthchecks-ping-url` (the full `https://hc-ping.com/<uuid>`) and
   `healthchecks-api-key` (read-write project key; used only by the scripts).
-- `install.sh` copies the first three into the Kubernetes Secret
+- `install.sh` always copies the two Pushover keys into the Kubernetes Secret
   `alertmanager-credentials`. The chart mounts it into Alertmanager at
   `/etc/alertmanager/secrets/alertmanager-credentials/`, and the config points
-  at those files with `user_key_file`, `token_file` and `url_file`.
+  at those files with `user_key_file` and `token_file`.
+- Until `healthchecks-ping-url` is a real `https://hc-ping.com/<uuid>` URL,
+  Watchdog is routed to the `null` receiver (no webhook, no errors). The
+  Healthchecks receiver lives in `values-healthchecks.yaml`.
+- **To turn the dead man's switch on:** fix both Healthchecks files
+  (`healthchecks-ping-url` and `healthchecks-api-key`), then re-run
+  `KUBECONFIG=~/.kube/homelab-k3s.yaml ./monitoring/install.sh`. That is the
+  only step: the script adds the ping URL to the Secret and applies the overlay.
 - Rotating a key: overwrite the file, run `./monitoring/install.sh` again, then
   `kubectl -n monitoring rollout restart statefulset alertmanager-kps-alertmanager`.
 
@@ -186,7 +193,9 @@ check *down* and its own Pushover integration pages you from outside your house.
 In Healthchecks, set the check to **period 10 minutes, grace 10 minutes**
 (pings every 5, so one or two can be lost), and add a **Pushover integration**
 (Integrations -> Add -> Pushover) at *Emergency* or *High* priority, so a dead
-pipeline is just as loud as a critical alert.
+pipeline is just as loud as a critical alert. This integration is inside
+Healthchecks itself; it is separate from Alertmanager's Pushover routing and
+is what pages you if the Watchdog pings stop.
 
 ### Pause and auto-resume (planned downtime)
 
