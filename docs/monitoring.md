@@ -248,6 +248,7 @@ Do **not** silence `Watchdog`; pause the check with `homelab-sleep` instead.
 - The chart's `KubeJobFailed` is off: the backup CronJob keeps its last 3 failed
   Jobs, so it would keep firing after a backup recovered. `DutchBlitzBackupJobFailed`
   replaces it and clears on the next successful backup.
+- Alertmanager's own send-failure alerts (`AlertmanagerFailedToSendAlerts`, `AlertmanagerClusterFailedToSendAlerts`) are routed to the normal-priority Pushover receiver, not emergency: paging because it couldn't page is silly, and a real outage is covered by the Healthchecks dead man's switch.
 - Chart `critical` alerts are paging-worthy but rare on a healthy 3-node
   cluster. If one turns out to be noisy, either add a silence or lower it in
   `values.yaml` by routing that `alertname` to the warning receiver.

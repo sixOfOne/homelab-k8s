@@ -84,6 +84,11 @@ alertmanager:
         - receiver: "null"
           matchers:
             - alertname = "Watchdog"
+        # Alertmanager "couldn't send" alarms are not a reason to emergency-page;
+        # Healthchecks covers a real outage if paging is actually down.
+        - receiver: pushover-warning
+          matchers:
+            - alertname =~ "Alertmanager.*FailedToSendAlerts"
         - receiver: pushover-critical
           matchers:
             - severity = "critical"

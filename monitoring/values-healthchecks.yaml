@@ -13,6 +13,11 @@ alertmanager:
           group_wait: 0s
           group_interval: 1m
           repeat_interval: 5m
+        # Alertmanager "couldn't send" alarms page at normal priority, not emergency.
+        # Healthchecks covers a real outage if paging is actually down.
+        - receiver: pushover-warning
+          matchers:
+            - alertname =~ "Alertmanager.*FailedToSendAlerts"
         - receiver: pushover-critical
           matchers:
             - severity = "critical"
