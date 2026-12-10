@@ -1,0 +1,91 @@
+# Argo CD for a small homelab: non-HA, one replica of everything, no ingress.
+# Reach the UI with: kubectl -n argocd port-forward svc/argocd-server 8080:80
+# Chart: argo/argo-cd (version pinned in docs/gitops.md).
+
+global:
+  domain: localhost
+
+configs:
+  params:
+    # Safe only because there is no Ingress: TLS is not terminated by the
+    # server and the UI is reachable only through kubectl port-forward.
+    server.insecure: true
+  cm:
+    # Phase 1: no anonymous access, no auto-created apps.
+    users.anonymous.enabled: "false"
+
+# Dex (SSO) is not needed; the built-in admin user is enough for one person.
+dex:
+  enabled: false
+
+redis-ha:
+  enabled: false
+
+controller:
+  replicas: 1
+  resources:
+    requests: {cpu: 100m, memory: 256Mi}
+    limits: {cpu: 500m, memory: 768Mi}
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+server:
+  replicas: 1
+  resources:
+    requests: {cpu: 25m, memory: 64Mi}
+    limits: {cpu: 250m, memory: 256Mi}
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+  ingress:
+    enabled: false
+
+repoServer:
+  replicas: 1
+  resources:
+    requests: {cpu: 50m, memory: 128Mi}
+    limits: {cpu: 500m, memory: 512Mi}
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+applicationSet:
+  replicas: 1
+  resources:
+    requests: {cpu: 25m, memory: 64Mi}
+    limits: {cpu: 200m, memory: 256Mi}
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+notifications:
+  enabled: true
+  resources:
+    requests: {cpu: 10m, memory: 32Mi}
+    limits: {cpu: 100m, memory: 128Mi}
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+redis:
+  resources:
+    requests: {cpu: 25m, memory: 32Mi}
+    limits: {cpu: 200m, memory: 128Mi}
+  # Sidecar that turns Redis stats into Prometheus metrics. Without it the
+  # ServiceMonitor below has nothing to scrape.
+  exporter:
+    enabled: true
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+# The kube-prometheus-stack release `kps` has an empty serviceMonitorSelector
+# and selectNilUsesHelmValues=false, so it picks up ServiceMonitors in every
+# namespace without any extra label.

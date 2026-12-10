@@ -1,0 +1,12 @@
+# Sealed Secrets controller, installed with Helm into kube-system.
+# fullnameOverride makes the controller answer to the name `kubeseal` expects
+# by default (sealed-secrets-controller in kube-system).
+fullnameOverride: sealed-secrets-controller
+
+resources:
+  requests:
+    cpu: 25m
+    memory: 48Mi
+  limits:
+    cpu: 200m
+    memory: 192Mi

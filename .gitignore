@@ -27,3 +27,6 @@ ansible/.k3s-token
 # local junk
 screens/
 .DS_Store
+
+# public sealed-secrets certificate (encrypt-only, safe to commit)
+!secrets/pub-cert.pem
