@@ -326,3 +326,69 @@ With the private values, `argocd app diff monitoring-kps --core` shows only the
 `monitoring-manifests` additionally shows the Mission Control dashboard's
 description text, which is now generic in the public repo (it used to contain a
 LAN hostname). Nothing is synced until you decide to.
+
+## Phase 3: Dutch Blitz and cloudflared in Argo CD
+
+### Where things live
+
+| Piece | Repo / path |
+|---|---|
+| Dutch Blitz base (Namespace, ConfigMap, PVC, Deployment, Service, Ingress), placeholders | this repo, `workloads/dutch-blitz/base` |
+| Backup CronJob, placeholder bucket | this repo, `workloads/dutch-blitz/backup` |
+| cloudflared (tunnel connectors) | this repo, `workloads/cloudflared` |
+| Real LAN host, bucket name, `CLERK_DEV_BYPASS` patch, **image tag** | private repo, `dutch-blitz/overlay/{app,backup}` |
+| Applications | `clusters/homelab/apps/dutch-blitz.yaml`, `cloudflared.yaml` |
+
+The private overlay pulls the public bases with a **remote kustomize URL pinned
+to a commit** of this repo:
+
+```yaml
+resources:
+  - https://github.com/sixOfOne/homelab-k8s//workloads/dutch-blitz/base?ref=<commit sha>
+```
+
+Why this and not an Argo CD multi-source app: Argo CD's `$ref` sources only
+work for Helm value files. A kustomize overlay cannot reach into another
+source's files, so the overlay has to fetch its base itself. Pinning `ref` to a
+commit means a change to the public base only reaches the cluster after a
+separate, reviewable bump of that `ref` in the private repo. Merge PRs in this
+repo with a **merge commit** (not squash) so the pinned commit stays reachable.
+
+`app/` and `backup/` are separate kustomizations because the `images:`
+transformer in `app/` would otherwise also rewrite the backup CronJob's own
+pinned image (`sha-c2c5056`).
+
+`newTag` in `dutch-blitz/overlay/app/kustomization.yaml` is the only place
+the deployed tag lives.
+
+### Safety
+
+- The PVC `dutch-blitz-data` (the SQLite database) and both Namespaces carry
+  `argocd.argoproj.io/sync-options: Prune=false,Delete=false`. Argo CD will
+  never prune or delete them, even if they disappear from git.
+- Both Applications: manual sync, no `resources-finalizer` (deleting the
+  Application deletes nothing), `Prune=false,Delete=false` on the Application.
+- Secrets are not part of these apps. They are SealedSecrets in `secrets/`.
+- The Deployment uses `Recreate` (one SQLite writer). A sync that changes the
+  pod template stops the old pod before starting the new one: a short outage.
+
+Check what a sync would do before every sync:
+
+```bash
+kubectl config set-context --current --namespace argocd
+argocd app diff dutch-blitz --core
+argocd app diff cloudflared --core
+argocd app sync dutch-blitz --core --prune=false     # only after reading the diff
+kubectl config set-context --current --namespace default
+```
+
+### The deploy flow
+
+1. Merge a PR in `sixOfOne/dutch-blitz`. The **Image** workflow publishes `sha-xxxxxxx`.
+2. Its **Deploy bump** workflow opens "Deploy dutch-blitz sha-xxxxxxx" in
+   `homelab-k8s-private` (one-line `newTag` change).
+3. Merge that PR.
+4. Argo CD shows `dutch-blitz` OutOfSync. Read the diff (only the image line
+   should change), then sync it by hand.
+
+Roll back by reverting the bump PR and syncing again.

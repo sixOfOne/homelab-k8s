@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  annotations:
+    # Deleting the namespace would delete the PVC, so Argo CD must never do it.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+  name: dutch-blitz
