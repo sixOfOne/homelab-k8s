@@ -4,6 +4,10 @@ LAN only: **http://grafana.10.42.0.11.nip.io** (user `admin`, password in
 `~/.config/homelab-k8s/grafana-admin-password.txt` on the Mac). Grafana is
 deliberately not in the Cloudflare tunnel or public DNS.
 
+> The `10.42.0.x` addresses and `nip.io` hostnames in this repo are the same
+> placeholders used in the README. Replace `10.42.0.11` with the address of your
+> own Traefik LoadBalancer before installing.
+
 Everything lives in `monitoring/`:
 
 | File | What it is |
