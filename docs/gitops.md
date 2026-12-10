@@ -13,6 +13,32 @@ Values live in `clusters/homelab/sealed-secrets/values.yaml` and
 `https://bitnami.github.io/sealed-secrets` (the older `bitnami-labs.github.io`
 address now returns 404).
 
+## Pick the cluster
+
+Before running anything below, make sure `kubectl` talks to the homelab and not
+to some other cluster (for example an old EKS cluster left in your kubeconfig).
+Pick the homelab context once:
+
+```bash
+kubectl config use-context homelab
+```
+
+Or, without changing your default kubeconfig, point this shell at the homelab file:
+
+```bash
+export KUBECONFIG=~/.kube/homelab-k3s.yaml
+```
+
+Check which cluster you are on:
+
+```bash
+kubectl config current-context   # should print: homelab
+kubectl get nodes                # should list k3s-1, k3s-2, k3s-3
+```
+
+If `KUBECONFIG` is set in your shell it overrides `~/.kube/config`, so
+`unset KUBECONFIG` if a context switch seems to do nothing.
+
 ## Install (what was run)
 
 ```bash
@@ -53,8 +79,17 @@ kubectl -n argocd get secret argocd-initial-admin-secret \
   -o jsonpath='{.data.password}' | base64 -d; echo
 ```
 
-After you log in and set your own password, delete the initial secret:
-`kubectl -n argocd delete secret argocd-initial-admin-secret`.
+### After you change the admin password
+
+Once you have logged in and set your own password, remove the initial
+password so the bootstrap credential can no longer be used:
+
+```bash
+kubectl -n argocd delete secret argocd-initial-admin-secret
+```
+
+This only deletes the bootstrap secret. Your new password lives in Argo CD's
+own config and is not affected.
 
 ## Seal a secret
 
