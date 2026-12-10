@@ -24,9 +24,15 @@ spec:
         valueFiles:
           - $values/monitoring/values.yaml
           - $values/monitoring/values-healthchecks.yaml
+          - $lan/monitoring/values-lan.yaml   # real LAN hostnames, last so it wins
     - repoURL: https://github.com/sixOfOne/homelab-k8s.git
       targetRevision: main
       ref: values
+    # Private repo with the real LAN values (read-only deploy key, see
+    # secrets/argocd/homelab-k8s-private-repo.sealed.yaml).
+    - repoURL: git@github.com:sixOfOne/homelab-k8s-private.git
+      targetRevision: main
+      ref: lan
   syncPolicy:
     # No `automated:` block on purpose. Sync only by hand, after reviewing the diff.
     syncOptions:

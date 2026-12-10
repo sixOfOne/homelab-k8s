@@ -742,7 +742,7 @@
       "type": "timeseries",
       "id": 16,
       "title": "Blitz requests / s (Traefik)",
-      "description": "Only LAN traffic (blitz.10.42.0.11.nip.io). Public traffic skips Traefik.",
+      "description": "Only LAN traffic through the Traefik ingress. Public traffic skips Traefik.",
       "datasource": {
         "type": "prometheus",
         "uid": "prometheus"
