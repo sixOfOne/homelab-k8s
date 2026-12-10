@@ -1,0 +1,35 @@
+# kube-prometheus-stack, adopted from the existing Helm release `kps`.
+# LOOK-ONLY for now: no automated sync, so Argo CD only computes the diff.
+# No resources-finalizer, so deleting this Application never deletes the
+# monitoring stack.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring-kps
+  namespace: argocd
+  annotations:
+    # If a future root app manages this Application, never prune or delete it.
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  sources:
+    - repoURL: https://prometheus-community.github.io/helm-charts
+      chart: kube-prometheus-stack
+      targetRevision: 94.5.0          # same version as the live Helm release
+      helm:
+        releaseName: kps              # keeps resource names (kps-*) identical
+        valueFiles:
+          - $values/monitoring/values.yaml
+          - $values/monitoring/values-healthchecks.yaml
+    - repoURL: https://github.com/sixOfOne/homelab-k8s.git
+      targetRevision: main
+      ref: values
+  syncPolicy:
+    # No `automated:` block on purpose. Sync only by hand, after reviewing the diff.
+    syncOptions:
+      - ServerSideApply=true          # the Prometheus CRDs are too big for client-side apply
+      - PruneLast=true
+      - CreateNamespace=false

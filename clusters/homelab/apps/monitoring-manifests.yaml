@@ -1,0 +1,25 @@
+# The non-Helm part of monitoring/: Traefik PodMonitor, Dutch Blitz alert
+# rules and the Mission Control dashboard ConfigMap (monitoring/kustomization.yaml).
+# The kps chart itself is the monitoring-kps Application.
+# LOOK-ONLY for now: no automated sync, no resources-finalizer.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: monitoring-manifests
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: monitoring
+  source:
+    repoURL: https://github.com/sixOfOne/homelab-k8s.git
+    targetRevision: main
+    path: monitoring                  # kustomize picks up monitoring/kustomization.yaml
+  syncPolicy:
+    syncOptions:
+      - ServerSideApply=true
+      - PruneLast=true
+      - CreateNamespace=false

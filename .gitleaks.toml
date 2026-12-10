@@ -1,0 +1,14 @@
+# gitleaks config: the default rules, plus one narrow allowlist.
+# SealedSecret ciphertext (encryptedData values, base64 starting with "Ag")
+# is high-entropy and trips generic-api-key, but it can only be decrypted by
+# the controller in the cluster. Only lines shaped like `key: Ag<long base64>`
+# are allowed. Every other line, in every file, is still scanned.
+title = "homelab-k8s gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "SealedSecret encryptedData ciphertext"
+regexTarget = "line"
+regexes = ['''^\s+[A-Za-z0-9_.-]+: Ag[A-Za-z0-9+/=]{100,}$''']
