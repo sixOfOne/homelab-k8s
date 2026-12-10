@@ -1,0 +1,26 @@
+# Cloudflare Tunnel connectors for the public Dutch Blitz site.
+# Its own Application: the tunnel is the public entry point, so it is synced
+# (and rolled back) independently of app deploys. Nothing LAN-specific, so it
+# comes straight from this public repo.
+# Manual sync only, no resources-finalizer.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: cloudflared
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: cloudflared
+  source:
+    repoURL: https://github.com/sixOfOne/homelab-k8s.git
+    targetRevision: main
+    path: workloads/cloudflared
+  syncPolicy:
+    syncOptions:
+      - ServerSideApply=true
+      - PruneLast=true
+      - CreateNamespace=false

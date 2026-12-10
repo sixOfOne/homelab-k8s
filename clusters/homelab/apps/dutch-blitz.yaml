@@ -1,0 +1,31 @@
+# Dutch Blitz app + score backup CronJob, rendered from the private overlay
+# (which pulls the public bases in workloads/dutch-blitz/ by pinned commit).
+# Manual sync only. No resources-finalizer: deleting this Application never
+# deletes the app, the namespace or the SQLite PVC.
+#
+# The Deployment uses strategy Recreate (one SQLite writer), so any sync that
+# changes the Deployment stops the old pod before the new one starts: expect
+# roughly 10-30 seconds of downtime. Sync between games.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: dutch-blitz
+  namespace: argocd
+  annotations:
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  project: default
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: dutch-blitz
+  source:
+    repoURL: git@github.com:sixOfOne/homelab-k8s-private.git
+    targetRevision: main
+    path: dutch-blitz/overlay
+  # Secrets come from SealedSecrets (secrets/dutch-blitz/), applied separately.
+  syncPolicy:
+    # No `automated:` block on purpose.
+    syncOptions:
+      - ServerSideApply=true
+      - PruneLast=true
+      - CreateNamespace=false
