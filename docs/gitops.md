@@ -275,3 +275,54 @@ kubectl config set-context --current --namespace default
 
 Do not run `argocd app sync` until the diff shows only the tracking
 annotations.
+
+## Phase 2b: real LAN values live in a private repo
+
+The public repo only has placeholder addresses (`10.42.0.x`). The real LAN
+hostnames are in the private repo `sixOfOne/homelab-k8s-private`
+(`monitoring/values-lan.yaml`). The `monitoring-kps` Application lists three
+sources: the chart, this repo (`ref: values`), and the private repo
+(`ref: lan`). `values-lan.yaml` is the last value file, so it wins. Helm
+replaces lists instead of merging them, so that file restates the full
+Alertmanager `receivers` list. If you change receivers in
+`monitoring/values-healthchecks.yaml`, mirror the change in the private repo.
+
+How Argo CD reads the private repo: a **read-only deploy key** (ed25519).
+The public half is registered on the private repo; the private half exists
+only inside the SealedSecret `secrets/argocd/homelab-k8s-private-repo.sealed.yaml`
+(an Argo CD "repository" Secret, recognised by its label
+`argocd.argoproj.io/secret-type: repository`).
+
+### Check the connection
+
+```bash
+kubectl config set-context --current --namespace argocd
+argocd repo list --core        # STATUS should say Successful
+kubectl config set-context --current --namespace default
+```
+
+### Rotate the deploy key
+
+```bash
+K=$(umask 077; mktemp -d)
+ssh-keygen -t ed25519 -N '' -C argocd-readonly-homelab-k8s-private -f "$K/key"
+gh repo deploy-key add "$K/key.pub" -R sixOfOne/homelab-k8s-private --title "argocd-homelab-k3s (read-only)"   # no --allow-write
+kubectl -n argocd create secret generic homelab-k8s-private-repo \
+  --from-literal=type=git \
+  --from-literal=url=git@github.com:sixOfOne/homelab-k8s-private.git \
+  --from-file=sshPrivateKey="$K/key" --dry-run=client -o json \
+| python3 -c 'import json,sys; s=json.load(sys.stdin); s["metadata"].setdefault("labels",{})["argocd.argoproj.io/secret-type"]="repository"; json.dump(s,sys.stdout)' \
+| kubeseal --cert secrets/pub-cert.pem --scope strict -o yaml \
+  > secrets/argocd/homelab-k8s-private-repo.sealed.yaml
+rm -rf "$K"                                                       # the private key never stays on disk
+kubectl apply -f secrets/argocd/homelab-k8s-private-repo.sealed.yaml
+gh repo deploy-key list -R sixOfOne/homelab-k8s-private           # then delete the old key by id
+```
+
+### Look-only status
+
+With the private values, `argocd app diff monitoring-kps --core` shows only the
+`argocd.argoproj.io/tracking-id` annotation that Argo CD adds to every resource.
+`monitoring-manifests` additionally shows the Mission Control dashboard's
+description text, which is now generic in the public repo (it used to contain a
+LAN hostname). Nothing is synced until you decide to.
