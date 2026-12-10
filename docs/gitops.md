@@ -149,3 +149,129 @@ Argo CD's metrics are scraped through ServiceMonitors in the `argocd` namespace.
 The kube-prometheus-stack release `kps` has an empty `serviceMonitorSelector`,
 so it picks them up without extra labels. In Prometheus, the `argocd-*-metrics`
 jobs should all be `up`.
+
+## Phase 2: hand-made Secrets are now SealedSecrets
+
+The five Secrets that used to be created by hand (or by `monitoring/install.sh`)
+now come from git:
+
+| Secret | Sealed file |
+|---|---|
+| `cloudflared/cloudflared-token` | `secrets/cloudflared/cloudflared-token.sealed.yaml` |
+| `dutch-blitz/dutch-blitz-clerk` | `secrets/dutch-blitz/dutch-blitz-clerk.sealed.yaml` |
+| `dutch-blitz/dutch-blitz-backup-aws` | `secrets/dutch-blitz/dutch-blitz-backup-aws.sealed.yaml` |
+| `monitoring/alertmanager-credentials` | `secrets/monitoring/alertmanager-credentials.sealed.yaml` |
+| `monitoring/grafana-admin` | `secrets/monitoring/grafana-admin.sealed.yaml` |
+
+### How the adoption worked
+
+The controller refuses to overwrite a Secret it did not create (you would see
+`Resource "x" already exists and is not managed by SealedSecret`). To let it
+take over an existing Secret, the Secret must carry the annotation
+`sealedsecrets.bitnami.com/managed: "true"`. Each adoption was:
+
+```bash
+NS=monitoring; NAME=grafana-admin
+
+# 1. Seal the live Secret's data. The plaintext only travels through the pipe.
+#    Only name, namespace, type and data are kept; uid, resourceVersion and the
+#    last-applied annotation are dropped.
+kubectl -n $NS get secret $NAME -o json \
+| python3 -c 'import json,sys
+s=json.load(sys.stdin); m=s["metadata"]
+json.dump({"apiVersion":"v1","kind":"Secret","type":s["type"],
+  "metadata":{"name":m["name"],"namespace":m["namespace"],
+    "annotations":{"sealedsecrets.bitnami.com/managed":"true"}},
+  "data":s["data"]}, sys.stdout)' \
+| kubeseal --cert secrets/pub-cert.pem --scope strict -o yaml \
+  > secrets/$NS/$NAME.sealed.yaml
+
+# 2. Allow the controller to adopt the existing Secret, then apply.
+kubectl -n $NS annotate secret $NAME sealedsecrets.bitnami.com/managed=true
+kubectl apply -f secrets/$NS/$NAME.sealed.yaml
+
+# 3. Check: Synced, owned by the SealedSecret.
+kubectl -n $NS get sealedsecret $NAME          # SYNCED should be True
+kubectl -n $NS get secret $NAME -o jsonpath='{.metadata.ownerReferences[0].kind}'; echo
+```
+
+Before each apply, a sha256 of every key was recorded and compared afterwards.
+All keys matched byte for byte, so no workload saw a change. The controller
+also replaced the old `kubectl.kubernetes.io/last-applied-configuration`
+annotation (which contained a plaintext copy of the data) with its own metadata.
+
+The Secret now has an ownerReference to its SealedSecret. **Deleting the
+SealedSecret deletes the Secret** (Kubernetes garbage collection).
+
+`monitoring/install.sh` checks for the SealedSecret and no longer rewrites
+`alertmanager-credentials` when it exists.
+
+### Change ("re-seal") a value
+
+You never edit a `.sealed.yaml` by hand. Build a new Secret locally, seal it,
+apply, commit. Example: a new Cloudflare tunnel token copied to the clipboard:
+
+```bash
+kubectl -n cloudflared create secret generic cloudflared-token \
+  --from-literal=token="$(pbpaste)" \
+  --dry-run=client -o json \
+| kubeseal --cert secrets/pub-cert.pem --scope strict -o yaml \
+  > secrets/cloudflared/cloudflared-token.sealed.yaml
+kubectl apply -f secrets/cloudflared/cloudflared-token.sealed.yaml
+kubectl -n cloudflared rollout restart deploy/cloudflared   # env vars are read at start
+git add secrets/cloudflared/cloudflared-token.sealed.yaml && git commit -m "Rotate cloudflared token"
+```
+
+For a Secret with several keys, pass every key (`--from-literal` or
+`--from-file`), because the new SealedSecret replaces the whole Secret. To
+change one key and keep the rest, merge it into the existing file instead:
+
+```bash
+printf '%s' "$(pbpaste)" \
+| kubectl create secret generic dutch-blitz-clerk -n dutch-blitz \
+    --from-file=CLERK_SECRET_KEY=/dev/stdin --dry-run=client -o json \
+| kubeseal --cert secrets/pub-cert.pem --scope strict --merge-into \
+    secrets/dutch-blitz/dutch-blitz-clerk.sealed.yaml
+```
+
+Rotate the real credential at its source first (Clerk, AWS, Pushover,
+Cloudflare), then re-seal. Re-sealing does not make an old leaked value invalid.
+
+### Rotate the sealing key
+
+The controller adds a new sealing key every 30 days and keeps the old ones,
+so existing files keep working. After a new key appears:
+
+```bash
+kubeseal --fetch-cert > secrets/pub-cert.pem                       # new public cert
+for f in secrets/*/*.sealed.yaml; do
+  kubeseal --re-encrypt < "$f" > "$f.new" && mv "$f.new" "$f"      # re-encrypt with the newest key
+done
+# then back up the keys again (see "Back up and restore the sealed-secrets key")
+```
+
+`--re-encrypt` runs on the controller, so the plaintext never reaches your Mac.
+
+## Phase 2: monitoring in Argo CD (look-only)
+
+`clusters/homelab/apps/` holds two Applications:
+
+- `monitoring-kps`: kube-prometheus-stack 94.5.0 as release `kps`, with values
+  from `monitoring/values.yaml` and `monitoring/values-healthchecks.yaml` on
+  `main` (multi-source with a `$values` ref).
+- `monitoring-manifests`: `monitoring/kustomization.yaml` (Traefik PodMonitor,
+  Dutch Blitz rules, Mission Control dashboard).
+
+They have **no `automated` sync**, and no `resources-finalizer`, so Argo CD only
+compares git with the cluster. Deleting an Application does not delete the stack.
+
+```bash
+kubectl apply -f clusters/homelab/apps/                         # create or update the Applications
+kubectl -n argocd get applications                              # SYNC STATUS / HEALTH
+kubectl config set-context --current --namespace argocd        # --core uses the current namespace
+argocd app diff monitoring-kps --core                           # what a sync would change
+kubectl config set-context --current --namespace default
+```
+
+Do not run `argocd app sync` until the diff shows only the tracking
+annotations.
