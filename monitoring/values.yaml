@@ -1,0 +1,235 @@
+# kube-prometheus-stack values for the homelab k3s cluster.
+# Chart: prometheus-community/kube-prometheus-stack, pinned in install.sh.
+# Sized for 3 nodes x 4 vCPU / 8 GiB / 38 GiB disk.
+
+fullnameOverride: kps
+
+# --- k3s specifics -----------------------------------------------------------
+# k3s runs the controller-manager, scheduler and proxy inside the k3s binary
+# bound to 127.0.0.1, and its embedded etcd does not expose metrics by
+# default. Scraping them gives permanently red targets and noisy alerts, so
+# the scrapes and their rules are switched off. The API server, kubelet,
+# cAdvisor, CoreDNS, node-exporter and kube-state-metrics all work as is.
+kubeControllerManager:
+  enabled: false
+kubeScheduler:
+  enabled: false
+kubeProxy:
+  enabled: false
+kubeEtcd:
+  enabled: false
+
+defaultRules:
+  rules:
+    etcd: false
+    kubeControllerManager: false
+    kubeSchedulerAlerting: false
+    kubeSchedulerRecording: false
+    kubeProxy: false
+    windows: false
+  disabled:
+    # The backup CronJob keeps failed Jobs in its history (failedJobsHistoryLimit
+    # 3), so the generic KubeJobFailed alert would keep firing long after a
+    # backup has recovered. DutchBlitzBackup* in manifests/dutch-blitz-rules.yaml
+    # covers the only CronJob in the cluster and clears when a backup succeeds.
+    KubeJobFailed: true
+
+# --- Alertmanager: pages Jeremy through Pushover ------------------------------
+# Routing lives in alertmanager.config below. It contains NO credentials:
+# Alertmanager reads them from files mounted from the Secret
+# "alertmanager-credentials", which install.sh builds from key files on the
+# Mac (see docs/monitoring.md). Severity map:
+#   critical -> Pushover priority 2 (emergency, repeats until acknowledged)
+#   warning  -> Pushover priority 0 (normal)
+#   Watchdog -> "null" until Healthchecks files are valid; then install.sh
+#                also applies values-healthchecks.yaml (webhook every ~5m)
+#   info/none -> dropped
+alertmanager:
+  enabled: true
+  alertmanagerSpec:
+    replicas: 1
+    retention: 120h
+    # Silences and notification state live here, so a pod restart does not
+    # un-silence everything.
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 1Gi
+    # Mounted at /etc/alertmanager/secrets/alertmanager-credentials/<key>
+    secrets:
+      - alertmanager-credentials
+    resources:
+      requests:
+        cpu: 10m
+        memory: 48Mi
+      limits:
+        memory: 192Mi
+  config:
+    global:
+      resolve_timeout: 5m
+    route:
+      receiver: "null"
+      group_by: ["alertname", "namespace"]
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 12h
+      routes:
+        # Watchdog is always firing. Until Healthchecks is configured, send
+        # it nowhere so Alertmanager does not retry a bad webhook. install.sh
+        # overlays values-healthchecks.yaml once the ping URL validates.
+        - receiver: "null"
+          matchers:
+            - alertname = "Watchdog"
+        # Alertmanager "couldn't send" alarms are not a reason to emergency-page;
+        # Healthchecks covers a real outage if paging is actually down.
+        - receiver: pushover-warning
+          matchers:
+            - alertname =~ "Alertmanager.*FailedToSendAlerts"
+        - receiver: pushover-critical
+          matchers:
+            - severity = "critical"
+          group_wait: 30s
+          # The emergency itself repeats every 60s for up to 1h until
+          # acknowledged; this only re-sends if it is still firing after that.
+          repeat_interval: 3h
+        - receiver: pushover-warning
+          matchers:
+            - severity = "warning"
+          repeat_interval: 12h
+        # severity=info and severity=none (InfoInhibitor) fall through to "null".
+    inhibit_rules:
+      # A critical alert hides the warning version of the same alert.
+      - source_matchers:
+          - severity = "critical"
+        target_matchers:
+          - severity = "warning"
+        equal: ["alertname", "namespace"]
+    receivers:
+      - name: "null"
+      - name: pushover-critical
+        pushover_configs:
+          - user_key_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-user-key
+            token_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-app-token
+            send_resolved: true
+            # Emergency while firing; the "resolved" message is a normal
+            # priority note (priority 2 would start a new emergency).
+            priority: '{{ if eq .Status "firing" }}2{{ else }}0{{ end }}'
+            retry: 60s
+            expire: 1h
+            sound: siren
+            title: '{{ if eq .Status "firing" }}CRITICAL{{ else }}RESOLVED{{ end }}: {{ .CommonLabels.alertname }}'
+            url: http://grafana.10.42.0.11.nip.io/alerting/list
+      - name: pushover-warning
+        pushover_configs:
+          - user_key_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-user-key
+            token_file: /etc/alertmanager/secrets/alertmanager-credentials/pushover-app-token
+            send_resolved: true
+            priority: "0"
+            title: '{{ if eq .Status "firing" }}Warning{{ else }}Resolved{{ end }}: {{ .CommonLabels.alertname }}'
+            url: http://grafana.10.42.0.11.nip.io/alerting/list
+
+# --- Prometheus --------------------------------------------------------------
+prometheus:
+  prometheusSpec:
+    retention: 7d
+    retentionSize: 9GB
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+    # Pick up every ServiceMonitor, PodMonitor and PrometheusRule in the
+    # cluster, not only ones carrying this Helm release's label.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+    resources:
+      requests:
+        cpu: 100m
+        memory: 512Mi
+      limits:
+        memory: 2Gi
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: local-path
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 10Gi
+
+prometheusOperator:
+  resources:
+    requests:
+      cpu: 20m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+kube-state-metrics:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 48Mi
+    limits:
+      memory: 192Mi
+
+# All nodes are Linux; skip the AIX and macOS node dashboards.
+nodeExporter:
+  operatingSystems:
+    aix:
+      enabled: false
+    darwin:
+      enabled: false
+
+prometheus-node-exporter:
+  resources:
+    requests:
+      cpu: 10m
+      memory: 24Mi
+    limits:
+      memory: 96Mi
+
+# --- Grafana: LAN only through Traefik ---------------------------------------
+# Never add this host to the Cloudflare tunnel or public DNS.
+grafana:
+  admin:
+    # Created by install.sh from a generated password; never in git.
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+  ingress:
+    enabled: true
+    ingressClassName: traefik
+    hosts:
+      - grafana.10.42.0.11.nip.io
+    path: /
+  grafana.ini:
+    server:
+      root_url: http://grafana.10.42.0.11.nip.io/
+    analytics:
+      check_for_updates: false
+      reporting_enabled: false
+    users:
+      allow_sign_up: false
+  # Dashboards and data sources are provisioned from ConfigMaps, so the
+  # pod keeps no state worth a PVC.
+  persistence:
+    enabled: false
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      labelValue: "1"
+      searchNamespace: ALL
+      folderAnnotation: grafana_folder
+      provider:
+        foldersFromFilesStructure: true
+  resources:
+    requests:
+      cpu: 50m
+      memory: 256Mi
+    limits:
+      memory: 512Mi

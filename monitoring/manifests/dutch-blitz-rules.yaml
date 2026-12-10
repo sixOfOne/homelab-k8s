@@ -1,0 +1,91 @@
+# Alerts for the Dutch Blitz homelab deployment, routed by Alertmanager:
+#   severity=critical -> Pushover emergency (priority 2)
+#   severity=warning  -> Pushover normal (priority 0)
+# See docs/monitoring.md ("On call") for the full map.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: dutch-blitz
+  namespace: monitoring
+spec:
+  groups:
+    - name: dutch-blitz.backups
+      rules:
+        - alert: DutchBlitzBackupStale
+          # The CronJob runs every 15 minutes, so 45 minutes is three misses.
+          # Ignored for 20 minutes after Prometheus (re)starts: after a
+          # homelab-wake the first backup has not had a chance to run yet.
+          expr: |
+            (time() - max(kube_cronjob_status_last_successful_time{namespace="dutch-blitz", cronjob="dutch-blitz-backup"}) > 45 * 60)
+            and on() (time() - process_start_time_seconds{job="kps-prometheus"} > 20 * 60)
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: Dutch Blitz backup has not succeeded in 45 minutes
+            description: "Last successful S3 snapshot was {{ $value | humanizeDuration }} ago."
+        - alert: DutchBlitzBackupFailingForHours
+          # Same signal as above, escalated: three hours is 12 missed backups,
+          # i.e. real data-loss exposure.
+          expr: |
+            (time() - max(kube_cronjob_status_last_successful_time{namespace="dutch-blitz", cronjob="dutch-blitz-backup"}) > 3 * 3600)
+            and on() (time() - process_start_time_seconds{job="kps-prometheus"} > 20 * 60)
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: Dutch Blitz backups have failed for over 3 hours
+            description: "Last successful S3 snapshot was {{ $value | humanizeDuration }} ago. Check: kubectl -n dutch-blitz get jobs,pods; kubectl -n dutch-blitz logs job/<latest>"
+        - alert: DutchBlitzBackupMissing
+          # No successful run on record at all (or kube-state-metrics lost it).
+          expr: |
+            absent(kube_cronjob_status_last_successful_time{namespace="dutch-blitz", cronjob="dutch-blitz-backup"})
+          for: 45m
+          labels:
+            severity: warning
+          annotations:
+            summary: No successful Dutch Blitz backup on record
+        - alert: DutchBlitzBackupJobFailed
+          # A backup Job failed and no backup has succeeded since. Clears by
+          # itself once the next backup works, even though the failed Job
+          # stays in the CronJob history.
+          expr: |
+            (max(kube_job_status_start_time{namespace="dutch-blitz", job_name=~"dutch-blitz-backup-.*"} and on(namespace, job_name) (kube_job_status_failed{namespace="dutch-blitz", job_name=~"dutch-blitz-backup-.*"} > 0)) or vector(0))
+            > on() max(kube_cronjob_status_last_successful_time{namespace="dutch-blitz", cronjob="dutch-blitz-backup"})
+          for: 1m
+          labels:
+            severity: warning
+          annotations:
+            summary: The latest Dutch Blitz backup Job failed
+    - name: dutch-blitz.site
+      rules:
+        - alert: DutchBlitzDown
+          # 10 minutes so a reboot (homelab-wake) does not page while k3s and
+          # the pod are still starting.
+          expr: |
+            kube_deployment_status_replicas_available{namespace="dutch-blitz", deployment="dutch-blitz"} < 1
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: The Dutch Blitz pod is not available
+            description: "No ready dutch-blitz pod for 10 minutes. kubectl -n dutch-blitz describe pod / logs deploy/dutch-blitz"
+        - alert: DutchBlitzTunnelDown
+          # No Cloudflare edge connections at all (or cloudflared metrics gone):
+          # the public site is unreachable even if the pod is fine.
+          expr: |
+            (sum(cloudflared_tunnel_ha_connections) or vector(0)) == 0
+          for: 10m
+          labels:
+            severity: critical
+          annotations:
+            summary: Cloudflare tunnel has no edge connections, so blitz.sixofonedev.com is unreachable
+        - alert: CloudflareTunnelDegraded
+          # 8 is healthy (2 connectors x 4). 1-3 means one connector is down.
+          expr: |
+            sum(cloudflared_tunnel_ha_connections) < 8 and sum(cloudflared_tunnel_ha_connections) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Cloudflare tunnel is degraded (fewer than 8 edge connections; one connector may be down)

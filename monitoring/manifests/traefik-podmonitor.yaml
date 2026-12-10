@@ -1,0 +1,18 @@
+# k3s's bundled Traefik already serves Prometheus metrics on its "metrics"
+# entrypoint (:9100, --metrics.prometheus=true), but no Service exposes that
+# port, so we scrape the pod directly. No HelmChartConfig is needed.
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: traefik
+  namespace: kube-system
+  labels:
+    app.kubernetes.io/name: traefik
+spec:
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: traefik
+  podMetricsEndpoints:
+    - port: metrics
+      path: /metrics
+      interval: 30s
