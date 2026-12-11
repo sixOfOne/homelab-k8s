@@ -1,7 +1,7 @@
 # The non-Helm part of monitoring/: Traefik PodMonitor, Dutch Blitz alert
 # rules and the Mission Control dashboard ConfigMap (monitoring/kustomization.yaml).
 # The kps chart itself is the monitoring-kps Application.
-# LOOK-ONLY for now: no automated sync, no resources-finalizer.
+# Managed by Argo CD, synced by hand: no automated sync, no resources-finalizer.
 apiVersion: argoproj.io/v1alpha1
 kind: Application
 metadata:
