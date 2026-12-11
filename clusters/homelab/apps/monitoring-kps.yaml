@@ -1,5 +1,6 @@
 # kube-prometheus-stack, adopted from the existing Helm release `kps`.
-# LOOK-ONLY for now: no automated sync, so Argo CD only computes the diff.
+# Managed by Argo CD, synced by hand: no automated sync, so Argo CD only
+# computes the diff until you sync.
 # No resources-finalizer, so deleting this Application never deletes the
 # monitoring stack.
 apiVersion: argoproj.io/v1alpha1

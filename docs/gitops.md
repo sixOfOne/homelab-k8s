@@ -252,7 +252,7 @@ done
 
 `--re-encrypt` runs on the controller, so the plaintext never reaches your Mac.
 
-## Phase 2: monitoring in Argo CD (look-only)
+## Phase 2: monitoring in Argo CD
 
 `clusters/homelab/apps/` holds two Applications:
 
@@ -262,8 +262,10 @@ done
 - `monitoring-manifests`: `monitoring/kustomization.yaml` (Traefik PodMonitor,
   Dutch Blitz rules, Mission Control dashboard).
 
-They have **no `automated` sync**, and no `resources-finalizer`, so Argo CD only
-compares git with the cluster. Deleting an Application does not delete the stack.
+They have **no `automated` sync**, and no `resources-finalizer`, so Argo CD never
+syncs them on its own: you sync them by hand after reading the diff. Deleting an
+Application does not delete the stack. Both were first synced by hand in Phase 2
+and are now managed by Argo CD.
 
 ```bash
 kubectl apply -f clusters/homelab/apps/                         # create or update the Applications
@@ -273,8 +275,8 @@ argocd app diff monitoring-kps --core                           # what a sync wo
 kubectl config set-context --current --namespace default
 ```
 
-Do not run `argocd app sync` until the diff shows only the tracking
-annotations.
+Read the diff before every sync, and only sync when it shows the change you
+expect.
 
 ## Phase 2b: real LAN values live in a private repo
 
@@ -319,13 +321,17 @@ kubectl apply -f secrets/argocd/homelab-k8s-private-repo.sealed.yaml
 gh repo deploy-key list -R sixOfOne/homelab-k8s-private           # then delete the old key by id
 ```
 
-### Look-only status
+### Current status
 
-With the private values, `argocd app diff monitoring-kps --core` shows only the
-`argocd.argoproj.io/tracking-id` annotation that Argo CD adds to every resource.
-`monitoring-manifests` additionally shows the Mission Control dashboard's
+All four Applications (`monitoring-kps`, `monitoring-manifests`, `dutch-blitz`
+and `cloudflared`) are managed by Argo CD. Each is synced **manually**: there is
+no automated sync, no prune and no `resources-finalizer`, and the PVC and
+Namespaces are protected with `Prune=false,Delete=false`. Before the first
+sync, `argocd app diff monitoring-kps --core` showed only the
+`argocd.argoproj.io/tracking-id` annotation that Argo CD adds to every resource,
+and `monitoring-manifests` also showed the Mission Control dashboard's
 description text, which is now generic in the public repo (it used to contain a
-LAN hostname). Nothing is synced until you decide to.
+LAN hostname).
 
 ## Phase 3: Dutch Blitz and cloudflared in Argo CD
 

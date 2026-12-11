@@ -22,8 +22,9 @@ Everything lives in `monitoring/`:
 `scripts/homelab-sleep` and `scripts/homelab-wake` (symlinked into
 `~/.local/bin`) power the lab down and up safely, see "On call".
 
-The cloudflared PodMonitor lives with the cloudflared manifests in the
-dutch-blitz repo (`k8s/cloudflared/podmonitor.yaml`).
+The cloudflared PodMonitor lives with the cloudflared manifests in this
+repo, in `workloads/cloudflared` (`workloads/cloudflared/podmonitor.yaml`).
+Argo CD manages it through the `cloudflared` Application.
 
 ## The pieces
 
